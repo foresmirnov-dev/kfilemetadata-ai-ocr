@@ -16,10 +16,12 @@
 #include <QImage>
 #include <QPainter>
 #include <QPdfWriter>
+#include <QSettings>
 #include <QTemporaryDir>
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -80,6 +82,8 @@ int main(int argc, char **argv)
     qputenv("XDG_CONFIG_HOME", cfgDir.toUtf8());
     qputenv("KDE_OCR_ENABLED", "1");
     qputenv("KDE_OCR_PDF", "1");
+    qputenv("KDE_OCR_PAUSE_ON_BATTERY", "0");
+    qputenv("KDE_OCR_PAUSE_ON_POWER_SAVER", "0");
     qunsetenv("KDE_OCR_LANG");
     qunsetenv("KDE_OCR_LANGUAGES");
     qunsetenv("KDE_OCR_MAX_PDF_PAGES");
@@ -142,6 +146,30 @@ int main(int argc, char **argv)
     }
     std::cout << "[2] Safety filters (tiny, corrupt, smb://, .cache symlink) passed\n";
 
+    // [2b] Unified kde-local-airc config + power policy check (offline CI-safe: must never hang/crash without D-Bus).
+    {
+        const QString localAiRc = cfgDir + QStringLiteral("/kde-local-airc");
+        QSettings localAi(localAiRc, QSettings::IniFormat);
+        localAi.setValue(QStringLiteral("Inference/PreferredDevice"), QStringLiteral("CPU"));
+        localAi.setValue(QStringLiteral("Inference/PreferredBackend"), QStringLiteral("auto"));
+        localAi.setValue(QStringLiteral("Power/PauseOnBattery"), true);
+        localAi.setValue(QStringLiteral("Power/PauseOnPowerSaver"), true);
+        localAi.sync();
+
+        qunsetenv("KDE_OCR_PAUSE_ON_BATTERY");
+        qunsetenv("KDE_OCR_PAUSE_ON_POWER_SAVER");
+        KFileMetaData::SimpleExtractionResult powerProbe(
+            tinyPng, QStringLiteral("image/png"), KFileMetaData::ExtractionResult::ExtractPlainText);
+        imgExtractor->extract(&powerProbe);
+        require(powerProbe.text().isEmpty(), "Tiny icon under kde-local-airc power check must remain skipped");
+
+        // Restore deterministic test override so integration tests still run even if laptop is on battery.
+        qputenv("KDE_OCR_PAUSE_ON_BATTERY", "0");
+        qputenv("KDE_OCR_PAUSE_ON_POWER_SAVER", "0");
+        QFile::remove(localAiRc);
+        std::cout << "[2b] Unified kde-local-airc & non-blocking power policy probe passed\n";
+    }
+
     // Gate model-dependent integration tests cleanly so `ctest` passes on clean machines / distro CI.
     const auto detModel = KdeInference::Engine::resolveModel("ocr-det", "ocr/PP-OCRv6_det_small.onnx");
     const auto backends = KdeInference::Engine::listBackends();
@@ -159,6 +187,18 @@ int main(int argc, char **argv)
     }
 
     // 3. True multi-script OCR on a single image with Latin diacritics + Cyrillic + CJK simultaneously!
+    //    Strictly require EVERY installed script (&&, never ||) so a broken language pack cannot hide behind another.
+    auto hasPack = [](const std::string &packId, const std::string &fallbackRec) {
+        std::error_code ec;
+        const auto p = KdeInference::Engine::resolveModel("ocr-rec-" + packId, fallbackRec);
+        if (!p.empty() && std::filesystem::exists(p, ec) && !ec) return true;
+        const auto subDir = KdeInference::Engine::sharedModelsRoot() / "ocr" / "rec" / packId;
+        return std::filesystem::is_directory(subDir, ec) && !ec;
+    };
+    const bool hasLatinPack = hasPack("latin", "ocr/latin_PP-OCRv5_mobile_rec.onnx");
+    const bool hasEslavPack = hasPack("eslav", "ocr/eslav_PP-OCRv5_mobile_rec.onnx");
+    const bool hasCjkPack = hasPack("cjk", "ocr/PP-OCRv6_rec_small.onnx");
+
     qputenv("KDE_OCR_LANGUAGES", "all");
     qputenv("KDE_OCR_BACKEND", hasBackend("openvino") ? "openvino" : "auto");
     qputenv("KDE_OCR_DEVICE", "auto");
@@ -170,11 +210,25 @@ int main(int argc, char **argv)
         const QString text = res.text();
         std::cout << "[3] Multi-script single-image (Languages=all):\n" << text.toStdString() << "\n";
         require(!text.trimmed().isEmpty(), "Expected non-empty OCR output");
-        require(text.contains(QStringLiteral("München"), Qt::CaseInsensitive)
-                || text.contains(QStringLiteral("Prüfbericht"), Qt::CaseInsensitive)
-                || text.contains(QStringLiteral("Договор"), Qt::CaseInsensitive)
-                || text.contains(QStringLiteral("Dolphin"), Qt::CaseInsensitive),
-                "Missing expected recognized text in multi-script OCR");
+        require(text.contains(QStringLiteral("Dolphin"), Qt::CaseInsensitive)
+                && text.contains(QStringLiteral("2026")),
+                "Missing ASCII tokens (Dolphin / 2026) in multi-script OCR");
+        if (hasLatinPack) {
+            require(text.contains(QStringLiteral("München"), Qt::CaseInsensitive)
+                    && text.contains(QStringLiteral("Prüfbericht"), Qt::CaseInsensitive),
+                    "Missing Latin diacritics (München && Prüfbericht) in multi-script OCR");
+        }
+        if (hasEslavPack) {
+            require(text.contains(QStringLiteral("Договор"), Qt::CaseInsensitive)
+                    && text.contains(QStringLiteral("4829")),
+                    "Missing Cyrillic line (Договор && 4829) in multi-script OCR");
+        }
+        if (hasCjkPack) {
+            require(text.contains(QStringLiteral("東京"))
+                    && text.contains(QStringLiteral("検索")),
+                    "Missing CJK tokens (東京 && 検索) in multi-script OCR");
+        }
+        require(hasLatinPack || hasEslavPack || hasCjkPack, "No OCR script pack was verified in multi-script test");
     }
 
     // 4. Transparent PNG (black text on alpha=0 background) must composite onto white cleanly.
@@ -191,8 +245,10 @@ int main(int argc, char **argv)
         const QString text = res.text();
         std::cout << "[4] Transparent PNG (Latin diacritics):\n" << text.toStdString() << "\n";
         require(text.contains(QStringLiteral("café"), Qt::CaseInsensitive)
-                || text.contains(QStringLiteral("français"), Qt::CaseInsensitive),
-                "Missing text from transparent PNG");
+                && text.contains(QStringLiteral("français"), Qt::CaseInsensitive)
+                && text.contains(QStringLiteral("España"), Qt::CaseInsensitive)
+                && text.contains(QStringLiteral("comunicación"), Qt::CaseInsensitive),
+                "Missing expected Latin diacritics from transparent PNG");
     }
 
     // 5. Cross-vendor ONNX Runtime backend on the exact same plugin binary (when installed).

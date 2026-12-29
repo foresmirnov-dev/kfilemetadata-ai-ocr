@@ -30,6 +30,8 @@ struct OcrConfig {
     int minImageSidePx = 96;
     qint64 maxImagePixels = 40'000'000;
     int idleUnloadSeconds = 45;
+    bool pauseOnBattery = true;
+    bool pauseOnPowerSaver = true;
 };
 
 struct LanguagePackInfo {

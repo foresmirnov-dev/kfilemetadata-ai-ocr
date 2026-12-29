@@ -6,6 +6,9 @@
 #include "aiocrextractor.h"
 
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusVariant>
 #include <QDir>
 #include <QFileInfo>
 #include <QImageReader>
@@ -96,6 +99,32 @@ qint64 parseInt64Setting(const QSettings &st, const QString &key, qint64 fallbac
     bool ok = false;
     const qint64 val = st.value(key).toLongLong(&ok);
     return ok ? std::clamp(val, lo, hi) : fallback;
+}
+
+QVariant unwrapDbusPropertyReply(const QDBusMessage &reply)
+{
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
+        return {};
+    }
+    const QVariant first = reply.arguments().constFirst();
+    if (first.canConvert<QDBusVariant>()) {
+        return first.value<QDBusVariant>().variant();
+    }
+    return first;
+}
+
+QVariant queryDbusPropertyFast(QDBusConnection &bus,
+                               const QString &service,
+                               const QString &path,
+                               const QString &iface,
+                               const QString &prop,
+                               int timeoutMs = 150)
+{
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        service, path, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
+    msg << iface << prop;
+    const QDBusMessage reply = bus.call(msg, QDBus::Block, timeoutMs);
+    return unwrapDbusPropertyReply(reply);
 }
 
 QString resolveLocalFilePath(const QString &inputUrl)
@@ -279,8 +308,9 @@ QStringList AiOcrExtractor::mimetypes() const
 OcrConfig AiOcrExtractor::loadConfig()
 {
     OcrConfig cfg;
-    const QString cfgPath = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
-        + QStringLiteral("/kfilemetadata-ai-ocrrc");
+    const QString cfgDir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+    const QString cfgPath = cfgDir + QStringLiteral("/kfilemetadata-ai-ocrrc");
+    const QString localAiPath = cfgDir + QStringLiteral("/kde-local-airc");
 
     {
         std::lock_guard<std::mutex> lock(m_configMutex);
@@ -288,15 +318,28 @@ OcrConfig AiOcrExtractor::loadConfig()
         const bool exists = fi.exists();
         const QDateTime mtime = exists ? fi.lastModified() : QDateTime();
 
-        if (m_hasCachedFileConfig && m_cachedConfigPath == cfgPath && m_cachedConfigMtime == mtime) {
+        const QFileInfo localAiFi(localAiPath);
+        const bool localAiExists = localAiFi.exists();
+        const QDateTime localAiMtime = localAiExists ? localAiFi.lastModified() : QDateTime();
+
+        if (m_hasCachedFileConfig
+            && m_cachedConfigPath == cfgPath && m_cachedConfigMtime == mtime
+            && m_cachedLocalAiPath == localAiPath && m_cachedLocalAiMtime == localAiMtime) {
             cfg = m_cachedFileConfig;
         } else {
+            QString rawBackend = QStringLiteral("auto");
+            QString rawDevice = QStringLiteral("auto");
             if (exists) {
                 QSettings st(cfgPath, QSettings::IniFormat);
                 cfg.enabled = st.value(QStringLiteral("General/Enabled"), cfg.enabled).toBool();
-                cfg.backendPreference = st.value(QStringLiteral("General/Backend"), QStringLiteral("auto")).toString().toStdString();
-                cfg.devicePreference = KdeInference::parseDeviceKind(
-                    st.value(QStringLiteral("General/Device"), QStringLiteral("auto")).toString().toStdString());
+                rawBackend = st.value(QStringLiteral("General/Backend"), QStringLiteral("auto")).toString().trimmed().toLower();
+                rawDevice = st.value(QStringLiteral("General/Device"), QStringLiteral("auto")).toString().trimmed().toLower();
+                if (!rawBackend.isEmpty()) {
+                    cfg.backendPreference = rawBackend.toStdString();
+                }
+                if (!rawDevice.isEmpty()) {
+                    cfg.devicePreference = KdeInference::parseDeviceKind(rawDevice.toStdString());
+                }
                 const QVariant langsVar = st.contains(QStringLiteral("General/Languages"))
                     ? st.value(QStringLiteral("General/Languages"))
                     : st.value(QStringLiteral("General/Language"), QStringLiteral("auto"));
@@ -311,8 +354,34 @@ OcrConfig AiOcrExtractor::loadConfig()
                 cfg.maxImagePixels = parseInt64Setting(st, QStringLiteral("Limits/MaxImagePixels"), cfg.maxImagePixels, 100'000, 100'000'000);
                 cfg.idleUnloadSeconds = parseIntSetting(st, QStringLiteral("Limits/IdleUnloadSeconds"), cfg.idleUnloadSeconds, 0, 3600);
             }
+            if (localAiExists) {
+                QSettings localAi(localAiPath, QSettings::IniFormat);
+                cfg.pauseOnBattery = localAi.value(QStringLiteral("Power/PauseOnBattery"), cfg.pauseOnBattery).toBool();
+                cfg.pauseOnPowerSaver = localAi.value(QStringLiteral("Power/PauseOnPowerSaver"), cfg.pauseOnPowerSaver).toBool();
+
+                if (rawBackend.isEmpty() || rawBackend == QLatin1String("auto")) {
+                    const QString prefBackend = localAi.value(QStringLiteral("Inference/PreferredBackend"), QStringLiteral("auto"))
+                                                    .toString()
+                                                    .trimmed()
+                                                    .toLower();
+                    if (!prefBackend.isEmpty()) {
+                        cfg.backendPreference = prefBackend.toStdString();
+                    }
+                }
+                if (rawDevice.isEmpty() || rawDevice == QLatin1String("auto")) {
+                    const QString prefDevice = localAi.value(QStringLiteral("Inference/PreferredDevice"), QStringLiteral("auto"))
+                                                   .toString()
+                                                   .trimmed()
+                                                   .toLower();
+                    if (!prefDevice.isEmpty()) {
+                        cfg.devicePreference = KdeInference::parseDeviceKind(prefDevice.toStdString());
+                    }
+                }
+            }
             m_cachedConfigPath = cfgPath;
             m_cachedConfigMtime = mtime;
+            m_cachedLocalAiPath = localAiPath;
+            m_cachedLocalAiMtime = localAiMtime;
             m_cachedFileConfig = cfg;
             m_hasCachedFileConfig = true;
         }
@@ -321,11 +390,13 @@ OcrConfig AiOcrExtractor::loadConfig()
     // Environment overrides take precedence (useful for per-session tuning and tests).
     cfg.enabled = envTruthy("KDE_OCR_ENABLED", cfg.enabled);
     cfg.enablePdfScans = envTruthy("KDE_OCR_PDF", cfg.enablePdfScans);
+    cfg.pauseOnBattery = envTruthy("KDE_OCR_PAUSE_ON_BATTERY", cfg.pauseOnBattery);
+    cfg.pauseOnPowerSaver = envTruthy("KDE_OCR_PAUSE_ON_POWER_SAVER", cfg.pauseOnPowerSaver);
     if (const char *v = std::getenv("KDE_OCR_BACKEND"); v && *v) {
-        cfg.backendPreference = v;
+        cfg.backendPreference = QString::fromLocal8Bit(v).trimmed().toLower().toStdString();
     }
     if (const char *v = std::getenv("KDE_OCR_DEVICE"); v && *v) {
-        cfg.devicePreference = KdeInference::parseDeviceKind(v);
+        cfg.devicePreference = KdeInference::parseDeviceKind(QString::fromLocal8Bit(v).trimmed().toLower().toStdString());
     }
     if (const char *v = std::getenv("KDE_OCR_LANGUAGES"); v && *v) {
         cfg.languages = v;
@@ -340,6 +411,61 @@ OcrConfig AiOcrExtractor::loadConfig()
         }
     }
     return cfg;
+}
+
+bool AiOcrExtractor::isPowerPaused(const OcrConfig &cfg)
+{
+    if (!cfg.pauseOnBattery && !cfg.pauseOnPowerSaver) {
+        return false;
+    }
+
+    bool onBattery = false;
+    bool powerSaver = false;
+    {
+        std::lock_guard<std::mutex> lock(m_powerMutex);
+        const auto now = std::chrono::steady_clock::now();
+        if (m_hasPowerCheck && (now - m_lastPowerCheck) < std::chrono::seconds(30)) {
+            onBattery = m_cachedOnBattery;
+            powerSaver = m_cachedPowerSaver;
+        } else {
+            QDBusConnection sysBus = QDBusConnection::systemBus();
+            if (sysBus.isConnected()) {
+                const QVariant battVar = queryDbusPropertyFast(
+                    sysBus,
+                    QStringLiteral("org.freedesktop.UPower"),
+                    QStringLiteral("/org/freedesktop/UPower"),
+                    QStringLiteral("org.freedesktop.UPower"),
+                    QStringLiteral("OnBattery"));
+                if (battVar.isValid()) {
+                    onBattery = battVar.toBool();
+                }
+
+                QVariant profVar = queryDbusPropertyFast(
+                    sysBus,
+                    QStringLiteral("org.freedesktop.UPower.PowerProfiles"),
+                    QStringLiteral("/org/freedesktop/UPower/PowerProfiles"),
+                    QStringLiteral("org.freedesktop.UPower.PowerProfiles"),
+                    QStringLiteral("ActiveProfile"));
+                if (!profVar.isValid()) {
+                    profVar = queryDbusPropertyFast(
+                        sysBus,
+                        QStringLiteral("net.hadess.PowerProfiles"),
+                        QStringLiteral("/net/hadess/PowerProfiles"),
+                        QStringLiteral("net.hadess.PowerProfiles"),
+                        QStringLiteral("ActiveProfile"));
+                }
+                if (profVar.isValid()) {
+                    powerSaver = (profVar.toString() == QLatin1String("power-saver"));
+                }
+            }
+            m_cachedOnBattery = onBattery;
+            m_cachedPowerSaver = powerSaver;
+            m_lastPowerCheck = now;
+            m_hasPowerCheck = true;
+        }
+    }
+
+    return (cfg.pauseOnBattery && onBattery) || (cfg.pauseOnPowerSaver && powerSaver);
 }
 
 bool AiOcrExtractor::shouldSkipPath(const QString &path)
@@ -361,6 +487,12 @@ void AiOcrExtractor::extract(KFileMetaData::ExtractionResult *result)
 
         const OcrConfig cfg = loadConfig();
         if (!cfg.enabled) {
+            return;
+        }
+
+        if (isPowerPaused(cfg)) {
+            qCDebug(KFILEMETADATA_AI_OCR) << "Skipping background OCR: paused on battery / power-saver per kde-local-airc for"
+                                          << result->inputUrl();
             return;
         }
 

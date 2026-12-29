@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QTimer>
 
+#include <chrono>
 #include <mutex>
 
 namespace KFileMetaDataAiOcr
@@ -31,6 +32,7 @@ public:
 
 private:
     OcrConfig loadConfig();
+    bool isPowerPaused(const OcrConfig &cfg);
     static bool shouldSkipPath(const QString &path);
     void scheduleIdleUnload(int idleSeconds);
     void releasePipelineSafely();
@@ -40,8 +42,16 @@ private:
     std::mutex m_configMutex;
     QString m_cachedConfigPath;
     QDateTime m_cachedConfigMtime;
+    QString m_cachedLocalAiPath;
+    QDateTime m_cachedLocalAiMtime;
     OcrConfig m_cachedFileConfig;
     bool m_hasCachedFileConfig = false;
+
+    std::mutex m_powerMutex;
+    std::chrono::steady_clock::time_point m_lastPowerCheck{};
+    bool m_hasPowerCheck = false;
+    bool m_cachedOnBattery = false;
+    bool m_cachedPowerSaver = false;
 
     std::mutex m_pipelineMutex;
     OcrPipeline m_pipeline;

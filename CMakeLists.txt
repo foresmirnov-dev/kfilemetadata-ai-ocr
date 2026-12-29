@@ -11,7 +11,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui DBus)
 find_package(KF6FileMetaData REQUIRED)
 find_package(KdeInference REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc)
@@ -45,6 +45,7 @@ set_target_properties(kfilemetadata_aiocrextractor PROPERTIES
 target_link_libraries(kfilemetadata_aiocrextractor PRIVATE
     Qt6::Core
     Qt6::Gui
+    Qt6::DBus
     KF6::FileMetaData
     KdeInference::KdeInference
     opencv_core
