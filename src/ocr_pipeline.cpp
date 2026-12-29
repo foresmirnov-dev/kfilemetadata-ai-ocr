@@ -246,9 +246,9 @@ struct RecognizerPack {
         Tensor &recInput = recIn[recIdx];
         float *rPtr = recInput.floatData();
         const std::size_t rPlane = static_cast<std::size_t>(kRecHeight) * static_cast<std::size_t>(bucketW);
-        std::fill_n(rPtr, 3 * rPlane, 0.0f);
 
         constexpr float inv = 1.0f / 127.5f;
+        const int padW = bucketW - targetW;
         for (int y = 0; y < kRecHeight; ++y) {
             const auto *row = resizedBgr.ptr<cv::Vec3b>(y);
             const std::size_t dstRow = static_cast<std::size_t>(y) * static_cast<std::size_t>(bucketW);
@@ -257,6 +257,12 @@ struct RecognizerPack {
                 rPtr[idx] = static_cast<float>(row[x][0]) * inv - 1.0f;
                 rPtr[rPlane + idx] = static_cast<float>(row[x][1]) * inv - 1.0f;
                 rPtr[2 * rPlane + idx] = static_cast<float>(row[x][2]) * inv - 1.0f;
+            }
+            if (padW > 0) {
+                const std::size_t padOff = dstRow + static_cast<std::size_t>(targetW);
+                std::fill_n(rPtr + padOff, padW, 0.0f);
+                std::fill_n(rPtr + rPlane + padOff, padW, 0.0f);
+                std::fill_n(rPtr + 2 * rPlane + padOff, padW, 0.0f);
             }
         }
 

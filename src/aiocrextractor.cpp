@@ -23,7 +23,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
+#include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -36,14 +39,24 @@ namespace KFileMetaDataAiOcr
 
 namespace
 {
-qint64 currentProcessRssMb()
+/// Returns private anonymous RAM + Swap (MiB) from /proc/self/status.
+/// Unlike raw VmRSS (which includes Baloo's 500+ MiB read-only LMDB index mmap and hides swapped heap),
+/// RssAnon + VmSwap accurately measures true heap/driver memory pressure inside baloo_file_extractor.
+qint64 currentPrivateAnonAndSwapMb()
 {
-    std::ifstream in("/proc/self/statm");
-    long long sizePages = 0, rssPages = 0;
-    if (!(in >> sizePages >> rssPages)) return 0;
-    const long pageSize = ::sysconf(_SC_PAGESIZE);
-    if (pageSize <= 0) return 0;
-    return static_cast<qint64>((rssPages * pageSize) / (1024LL * 1024LL));
+    std::ifstream in("/proc/self/status");
+    if (!in.is_open()) return 0;
+    std::string line;
+    long long rssAnonKb = 0;
+    long long vmSwapKb = 0;
+    while (std::getline(in, line)) {
+        if (line.rfind("RssAnon:", 0) == 0) {
+            std::sscanf(line.c_str() + 8, "%lld", &rssAnonKb);
+        } else if (line.rfind("VmSwap:", 0) == 0) {
+            std::sscanf(line.c_str() + 7, "%lld", &vmSwapKb);
+        }
+    }
+    return static_cast<qint64>((rssAnonKb + vmSwapKb) / 1024LL);
 }
 const QStringList kSupportedMimeTypes = {
     QStringLiteral("image/png"),
@@ -135,6 +148,8 @@ bool hasSkippedSegment(const QString &path)
         QStringLiteral("/#snapshot/"),
         QStringLiteral("/_sheets/"),
         QStringLiteral("/trim_strips/"),
+        QStringLiteral("/cut_strips/"),
+        QStringLiteral("/_tmp_frames/"),
         QStringLiteral("/qa/"),
         QStringLiteral("/textures/"),
         QStringLiteral("/sprites/"),
@@ -152,28 +167,57 @@ bool hasSkippedSegment(const QString &path)
     // Skip QA contact sheets and temp files.
     const QFileInfo fi(normalized);
     const QString fnameLower = fi.fileName().toLower();
-    if (fnameLower.startsWith(QLatin1String("qa_sheet")) || fnameLower.startsWith(QLatin1String("trim_strip"))) {
+    if (fnameLower.startsWith(QLatin1String("qa_sheet"))
+        || fnameLower.startsWith(QLatin1String("trim_strip"))
+        || fnameLower.startsWith(QLatin1String("cut_strip"))) {
         return true;
     }
 
-    // Walk ancestor directories up to $HOME (or 16 levels):
-    // respect freedesktop.org CACHEDIR.TAG and 3D-texture / photo-app library ancestors (*_tex/, *.lrdata/, *.photoslibrary/).
-    const QString homeClean = QDir::cleanPath(QDir::homePath());
-    QDir curDir = fi.dir();
-    for (int depth = 0; depth < 16; ++depth) {
-        const QString curPath = QDir::cleanPath(curDir.absolutePath());
-        const QString dirNameLower = curDir.dirName().toLower();
-        if (dirNameLower.endsWith(QLatin1String("_tex")) || dirNameLower == QLatin1String("tex")
-            || dirNameLower.endsWith(QLatin1String("_qa"))
-            || dirNameLower.endsWith(QLatin1String(".lrdata"))
-            || dirNameLower.endsWith(QLatin1String(".photoslibrary"))) {
-            return true;
+    // Cached ancestor directory check (eliminates up to 16 stat() syscalls per file in the same folder!).
+    const QString dirKey = QDir::cleanPath(fi.absolutePath());
+    {
+        static std::mutex s_dirCacheMutex;
+        static std::unordered_map<std::string, bool> s_dirSkipCache;
+        const std::string keyUtf8 = dirKey.toUtf8().toStdString();
+        bool cachedSkip = false;
+        bool cacheHit = false;
+        {
+            std::lock_guard<std::mutex> lk(s_dirCacheMutex);
+            if (auto it = s_dirSkipCache.find(keyUtf8); it != s_dirSkipCache.end()) {
+                cachedSkip = it->second;
+                cacheHit = true;
+            }
         }
-        if (QFileInfo::exists(curDir.filePath(QStringLiteral("CACHEDIR.TAG")))) {
-            return true;
-        }
-        if (curPath == homeClean || curPath == QLatin1String("/") || !curDir.cdUp()) {
-            break;
+        if (cacheHit) {
+            if (cachedSkip) return true;
+        } else {
+            bool skipDir = false;
+            const QString homeClean = QDir::cleanPath(QDir::homePath());
+            QDir curDir = fi.dir();
+            for (int depth = 0; depth < 16; ++depth) {
+                const QString curPath = QDir::cleanPath(curDir.absolutePath());
+                const QString dirNameLower = curDir.dirName().toLower();
+                if (dirNameLower.endsWith(QLatin1String("_tex")) || dirNameLower == QLatin1String("tex")
+                    || dirNameLower.endsWith(QLatin1String("_qa"))
+                    || dirNameLower.endsWith(QLatin1String(".lrdata"))
+                    || dirNameLower.endsWith(QLatin1String(".photoslibrary"))) {
+                    skipDir = true;
+                    break;
+                }
+                if (QFileInfo::exists(curDir.filePath(QStringLiteral("CACHEDIR.TAG")))) {
+                    skipDir = true;
+                    break;
+                }
+                if (curPath == homeClean || curPath == QLatin1String("/") || !curDir.cdUp()) {
+                    break;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(s_dirCacheMutex);
+                if (s_dirSkipCache.size() >= 4096) s_dirSkipCache.clear();
+                s_dirSkipCache.emplace(keyUtf8, skipDir);
+            }
+            if (skipDir) return true;
         }
     }
 
@@ -435,8 +479,8 @@ void AiOcrExtractor::extractImage(const QString &filePath,
 
     lease.release();
     // Hard self-protection for long-running baloo_file_extractor batches:
-    // if process RSS exceeds 1200 MiB during a huge crawl, drop compiled sessions immediately.
-    if (currentProcessRssMb() > 1200) {
+    // if private anonymous heap + swap exceeds 450 MiB, drop compiled sessions immediately.
+    if (currentPrivateAnonAndSwapMb() > 450) {
         releasePipelineSafely();
 #ifdef __GLIBC__
         ::malloc_trim(0);
@@ -546,7 +590,7 @@ void AiOcrExtractor::extractPdfScan(const QString &filePath,
     }
 
     lease.release();
-    if (currentProcessRssMb() > 1200) {
+    if (currentPrivateAnonAndSwapMb() > 450) {
         releasePipelineSafely();
 #ifdef __GLIBC__
         ::malloc_trim(0);
