@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: 2026 kfilemetadata-ai-ocr contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: CI (x86_64 & ARM64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: fedora:41
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Fedora 41 (x86_64, KF6 + ONNX Runtime)
+            runner: ubuntu-24.04
+            ort_arch: x64
+          - name: Fedora 41 (ARM64 aarch64, KF6 + ONNX Runtime)
+            runner: ubuntu-24.04-arm
+            ort_arch: aarch64
+
+    steps:
+      - name: Install KF6, Qt6, OpenCV, Poppler & build tools
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc-c++ cmake ninja-build git pkgconf-pkg-config curl tar gzip \
+            qt6-qtbase-devel extra-cmake-modules kf6-kfilemetadata-devel \
+            opencv-devel poppler-qt6-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Download ONNX Runtime (${{ matrix.ort_arch }})
+        run: |
+          ORT_VER="1.20.1"
+          curl -fSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-${{ matrix.ort_arch }}-${ORT_VER}.tgz" -o /tmp/ort.tgz
+          mkdir -p /tmp/ort
+          tar -xzf /tmp/ort.tgz --strip-components=1 -C /tmp/ort
+          rm -f /tmp/ort.tgz
+
+      - name: Build & install companion foresmirnov-dev/kde-inference
+        run: |
+          git clone --depth 1 https://github.com/foresmirnov-dev/kde-inference.git /tmp/kde-inference
+          cmake -S /tmp/kde-inference -B /tmp/kde-inference/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_PREFIX_PATH=/tmp/ort \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/kde-inference/build -j"$(nproc)"
+          cmake --install /tmp/kde-inference/build
+
+      - name: Configure, Build & Test kfilemetadata-ai-ocr (offline CI-safe)
+        env:
+          LD_LIBRARY_PATH: "/tmp/ort/lib:/usr/local/lib64:/usr/local/lib"
+          QT_QPA_PLATFORM: offscreen
+          XDG_DATA_HOME: /tmp/empty_ci_models
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="/usr/local;/tmp/ort" \
+            -DBUILD_TESTING=ON
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure -V
