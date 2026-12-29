@@ -113,8 +113,17 @@ bool hasSkippedSegment(const QString &path)
         QStringLiteral("/.thunderbird/"),
         QStringLiteral("/.git/"),
         QStringLiteral("/.venv/"),
+        QStringLiteral("/venv/"),
         QStringLiteral("/__pycache__/"),
         QStringLiteral("/node_modules/"),
+        QStringLiteral("/@eaDir/"),
+        QStringLiteral("/#recycle/"),
+        QStringLiteral("/#snapshot/"),
+        QStringLiteral("/_sheets/"),
+        QStringLiteral("/trim_strips/"),
+        QStringLiteral("/qa/"),
+        QStringLiteral("/textures/"),
+        QStringLiteral("/sprites/"),
     };
     const QString normalized = QDir::cleanPath(path);
     const QString withLeadingSlash = normalized.startsWith(QLatin1Char('/'))
@@ -123,6 +132,32 @@ bool hasSkippedSegment(const QString &path)
     for (const QString &frag : kSkipFragments) {
         if (withLeadingSlash.contains(frag)) {
             return true;
+        }
+    }
+
+    // Skip 3D texture directories (*_tex/, *.lrdata/, *.photoslibrary/) and QA contact sheets.
+    const QFileInfo fi(normalized);
+    const QString fnameLower = fi.fileName().toLower();
+    if (fnameLower.startsWith(QLatin1String("qa_sheet")) || fnameLower.startsWith(QLatin1String("trim_strip"))) {
+        return true;
+    }
+    const QString parentName = fi.dir().dirName().toLower();
+    if (parentName.endsWith(QLatin1String("_tex")) || parentName == QLatin1String("tex")
+        || parentName.endsWith(QLatin1String(".lrdata")) || parentName.endsWith(QLatin1String(".photoslibrary"))) {
+        return true;
+    }
+    // Respect freedesktop.org CACHEDIR.TAG standard.
+    if (QFileInfo::exists(fi.dir().filePath(QStringLiteral("CACHEDIR.TAG")))) {
+        return true;
+    }
+    // Deduplicate raw/<name>.png when sibling ../webp/<name>.webp already exists.
+    if (parentName == QLatin1String("raw")) {
+        QDir grandParent = fi.dir();
+        if (grandParent.cdUp()) {
+            const QString siblingWebp = grandParent.filePath(QStringLiteral("webp/") + fi.completeBaseName() + QStringLiteral(".webp"));
+            if (QFileInfo::exists(siblingWebp)) {
+                return true;
+            }
         }
     }
     return false;
