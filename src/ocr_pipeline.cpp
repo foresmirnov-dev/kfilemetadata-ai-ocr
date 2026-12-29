@@ -5,8 +5,11 @@
 
 #include "ocr_pipeline.h"
 
+#include <QFileInfo>
 #include <QLocale>
 #include <QPainter>
+#include <QSettings>
+#include <QStandardPaths>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -443,12 +446,32 @@ std::vector<std::string> OcrPipeline::resolveLanguagePacks(const std::string &re
     }
 
     if (norm.empty() || norm == "auto") {
-        // Respect the user's full ordered KDE/system UI language list (e.g. de_DE, ru_RU, en_US).
+        // 1. Respect the user's full ordered KDE/system UI language list (e.g. de_DE, ru_RU, en_US).
         const QStringList uiLangs = QLocale::system().uiLanguages();
         for (const QString &ql : uiLangs) {
             for (const std::string &cand : candidatePacksForLocaleToken(ql.toStdString())) {
                 if (addIfAvailable(cand)) {
                     break;
+                }
+            }
+        }
+        // 2. Also include configured KDE keyboard layouts (~/.config/kxkbrc Layout/LayoutList, e.g. "us,ru")
+        //    so users with an English UI and Cyrillic/Greek/Arabic/CJK keyboard get OCR for their documents automatically!
+        const QString kxkbPath = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+            + QStringLiteral("/kxkbrc");
+        if (QFileInfo::exists(kxkbPath)) {
+            QSettings kxkb(kxkbPath, QSettings::IniFormat);
+            const QVariant layoutVar = kxkb.value(QStringLiteral("Layout/LayoutList"));
+            const QStringList layouts = (layoutVar.typeId() == QMetaType::QStringList)
+                ? layoutVar.toStringList()
+                : layoutVar.toString().split(QLatin1Char(','), Qt::SkipEmptyParts);
+            for (const QString &lay : layouts) {
+                const QString code = lay.section(QLatin1Char('('), 0, 0).trimmed().toLower();
+                if (code.isEmpty()) continue;
+                for (const std::string &cand : candidatePacksForLocaleToken(code.toStdString())) {
+                    if (addIfAvailable(cand)) {
+                        break;
+                    }
                 }
             }
         }

@@ -305,7 +305,7 @@ OcrConfig AiOcrExtractor::loadConfig()
                     : langsVar.toString();
                 cfg.languages = langs.toStdString();
                 cfg.enablePdfScans = st.value(QStringLiteral("PDF/EnableScannedPdf"), cfg.enablePdfScans).toBool();
-                cfg.maxPdfPages = parseIntSetting(st, QStringLiteral("PDF/MaxPages"), cfg.maxPdfPages, 1, 100);
+                cfg.maxPdfPages = parseIntSetting(st, QStringLiteral("PDF/MaxPages"), cfg.maxPdfPages, 1, 500);
                 cfg.maxFileSizeMb = parseIntSetting(st, QStringLiteral("Limits/MaxFileSizeMb"), cfg.maxFileSizeMb, 1, 512);
                 cfg.minImageSidePx = parseIntSetting(st, QStringLiteral("Limits/MinImageSidePx"), cfg.minImageSidePx, 16, 4096);
                 cfg.maxImagePixels = parseInt64Setting(st, QStringLiteral("Limits/MaxImagePixels"), cfg.maxImagePixels, 100'000, 100'000'000);
@@ -336,7 +336,7 @@ OcrConfig AiOcrExtractor::loadConfig()
         bool ok = false;
         const int parsed = QByteArray(v).trimmed().toInt(&ok);
         if (ok && parsed > 0) {
-            cfg.maxPdfPages = std::clamp(parsed, 1, 100);
+            cfg.maxPdfPages = std::clamp(parsed, 1, 500);
         }
     }
     return cfg;

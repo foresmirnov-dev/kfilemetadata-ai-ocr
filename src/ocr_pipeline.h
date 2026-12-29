@@ -25,8 +25,8 @@ struct OcrConfig {
     /// "auto" (from KDE/system uiLanguages), "all" (every installed pack), or comma-separated pack/locale list.
     std::string languages = "auto";
     bool enablePdfScans = true;
-    int maxPdfPages = 12;
-    int maxFileSizeMb = 32;
+    int maxPdfPages = 50;
+    int maxFileSizeMb = 64;
     int minImageSidePx = 96;
     qint64 maxImagePixels = 40'000'000;
     int idleUnloadSeconds = 45;
