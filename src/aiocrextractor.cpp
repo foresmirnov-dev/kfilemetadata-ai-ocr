@@ -547,9 +547,10 @@ void AiOcrExtractor::extractPdfScan(const QString &filePath,
         auto page = doc->page(pageIdx);
         if (!page) continue;
 
-        // Bound render DPI so huge CAD/corrupt MediaBoxes can never trigger OOM.
+        // Bound render DPI so huge CAD/corrupt MediaBoxes (including NaN/Inf) can never trigger OOM.
         const QSizeF ptSize = page->pageSizeF();
-        if (ptSize.width() <= 1.0 || ptSize.height() <= 1.0) {
+        if (!std::isfinite(ptSize.width()) || !std::isfinite(ptSize.height())
+            || ptSize.width() <= 1.0 || ptSize.height() <= 1.0) {
             continue;
         }
         double dpi = 150.0;
