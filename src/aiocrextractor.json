@@ -1,0 +1,12 @@
+{
+    "Name": "AI OCR Extractor",
+    "Id": "org.kde.kfilemetadata.aiocrextractor",
+    "MimeTypes": {
+        "image/png": { "Version": "0.1" },
+        "image/jpeg": { "Version": "0.1" },
+        "image/webp": { "Version": "0.1" },
+        "image/tiff": { "Version": "0.1" },
+        "image/bmp": { "Version": "0.1" },
+        "application/pdf": { "Version": "0.1" }
+    }
+}
