@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <unistd.h>
 #include <vector>
 
 Q_LOGGING_CATEGORY(KFILEMETADATA_AI_OCR, "kf.filemetadata.extractors.aiocr", QtWarningMsg)
@@ -31,6 +33,15 @@ namespace KFileMetaDataAiOcr
 
 namespace
 {
+qint64 currentProcessRssMb()
+{
+    std::ifstream in("/proc/self/statm");
+    long long sizePages = 0, rssPages = 0;
+    if (!(in >> sizePages >> rssPages)) return 0;
+    const long pageSize = ::sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) return 0;
+    return static_cast<qint64>((rssPages * pageSize) / (1024LL * 1024LL));
+}
 const QStringList kSupportedMimeTypes = {
     QStringLiteral("image/png"),
     QStringLiteral("image/jpeg"),
@@ -406,7 +417,13 @@ void AiOcrExtractor::extractImage(const QString &filePath,
     }
 
     lease.release();
-    scheduleIdleUnload(cfg.idleUnloadSeconds);
+    // Hard self-protection for long-running baloo_file_extractor batches:
+    // if process RSS exceeds 1200 MiB during a huge crawl, drop compiled sessions immediately.
+    if (currentProcessRssMb() > 1200) {
+        releasePipelineSafely();
+    } else {
+        scheduleIdleUnload(cfg.idleUnloadSeconds);
+    }
 
     if (!allLines.isEmpty()) {
         result->append(allLines.join(QLatin1Char('\n')));
