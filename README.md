@@ -119,6 +119,11 @@ Test extraction on any image or scanned PDF without modifying the Baloo database
 QT_PLUGIN_PATH="$HOME/.local/lib/qt6/plugins:/usr/lib/qt6/plugins" kfilemetadata_dump6 -f screenshot.png
 ```
 
+## Related Repositories
+
+- **[`kde-inference`](https://github.com/foresmirnov-dev/kde-inference)** — Required cross-vendor inference plugin library (`OpenVINO` + `ONNX Runtime`, zero vendor lock-in).
+- **[`kde-visual-search`](https://github.com/foresmirnov-dev/kde-visual-search)** — Optional local semantic media search (photos, graphics, videos, speech, audio, and hybrid documents) for Dolphin & KRunner.
+
 ## License
 
 - **Plugin source code:** `LGPL-2.1-or-later` (`LICENSES/LGPL-2.1-or-later.txt`)
