@@ -25,6 +25,9 @@
 #include <fstream>
 #include <unistd.h>
 #include <vector>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 Q_LOGGING_CATEGORY(KFILEMETADATA_AI_OCR, "kf.filemetadata.extractors.aiocr", QtWarningMsg)
 
@@ -112,11 +115,11 @@ int countAlphaNum(const QString &s)
 
 bool hasSkippedSegment(const QString &path)
 {
-    static const QStringList kSkipFragments = {
+    static const QStringList kSkipFragmentsLower = {
         QStringLiteral("/.cache/"),
         QStringLiteral("/.thumbnails/"),
         QStringLiteral("/thumbnails/"),
-        QStringLiteral("/.local/share/Trash/"),
+        QStringLiteral("/.local/share/trash/"),
         QStringLiteral("/.local/share/icons/"),
         QStringLiteral("/.local/share/baloo/"),
         QStringLiteral("/.config/"),
@@ -127,7 +130,7 @@ bool hasSkippedSegment(const QString &path)
         QStringLiteral("/venv/"),
         QStringLiteral("/__pycache__/"),
         QStringLiteral("/node_modules/"),
-        QStringLiteral("/@eaDir/"),
+        QStringLiteral("/@eadir/"),
         QStringLiteral("/#recycle/"),
         QStringLiteral("/#snapshot/"),
         QStringLiteral("/_sheets/"),
@@ -137,36 +140,50 @@ bool hasSkippedSegment(const QString &path)
         QStringLiteral("/sprites/"),
     };
     const QString normalized = QDir::cleanPath(path);
-    const QString withLeadingSlash = normalized.startsWith(QLatin1Char('/'))
+    const QString withLeadingSlashLower = (normalized.startsWith(QLatin1Char('/'))
         ? normalized
-        : (QLatin1Char('/') + normalized);
-    for (const QString &frag : kSkipFragments) {
-        if (withLeadingSlash.contains(frag)) {
+        : (QLatin1Char('/') + normalized)).toLower();
+    for (const QString &frag : kSkipFragmentsLower) {
+        if (withLeadingSlashLower.contains(frag)) {
             return true;
         }
     }
 
-    // Skip 3D texture directories (*_tex/, *.lrdata/, *.photoslibrary/) and QA contact sheets.
+    // Skip QA contact sheets and temp files.
     const QFileInfo fi(normalized);
     const QString fnameLower = fi.fileName().toLower();
     if (fnameLower.startsWith(QLatin1String("qa_sheet")) || fnameLower.startsWith(QLatin1String("trim_strip"))) {
         return true;
     }
-    const QString parentName = fi.dir().dirName().toLower();
-    if (parentName.endsWith(QLatin1String("_tex")) || parentName == QLatin1String("tex")
-        || parentName.endsWith(QLatin1String(".lrdata")) || parentName.endsWith(QLatin1String(".photoslibrary"))) {
-        return true;
+
+    // Walk ancestor directories up to $HOME (or 16 levels):
+    // respect freedesktop.org CACHEDIR.TAG and 3D-texture / photo-app library ancestors (*_tex/, *.lrdata/, *.photoslibrary/).
+    const QString homeClean = QDir::cleanPath(QDir::homePath());
+    QDir curDir = fi.dir();
+    for (int depth = 0; depth < 16; ++depth) {
+        const QString curPath = QDir::cleanPath(curDir.absolutePath());
+        const QString dirNameLower = curDir.dirName().toLower();
+        if (dirNameLower.endsWith(QLatin1String("_tex")) || dirNameLower == QLatin1String("tex")
+            || dirNameLower.endsWith(QLatin1String("_qa"))
+            || dirNameLower.endsWith(QLatin1String(".lrdata"))
+            || dirNameLower.endsWith(QLatin1String(".photoslibrary"))) {
+            return true;
+        }
+        if (QFileInfo::exists(curDir.filePath(QStringLiteral("CACHEDIR.TAG")))) {
+            return true;
+        }
+        if (curPath == homeClean || curPath == QLatin1String("/") || !curDir.cdUp()) {
+            break;
+        }
     }
-    // Respect freedesktop.org CACHEDIR.TAG standard.
-    if (QFileInfo::exists(fi.dir().filePath(QStringLiteral("CACHEDIR.TAG")))) {
-        return true;
-    }
-    // Deduplicate raw/<name>.png when sibling ../webp/<name>.webp already exists.
-    if (parentName == QLatin1String("raw")) {
+
+    // Deduplicate raw/<name>.png when sibling ../webp/<name>.webp (any case) already exists.
+    if (fi.dir().dirName().compare(QLatin1String("raw"), Qt::CaseInsensitive) == 0) {
         QDir grandParent = fi.dir();
         if (grandParent.cdUp()) {
-            const QString siblingWebp = grandParent.filePath(QStringLiteral("webp/") + fi.completeBaseName() + QStringLiteral(".webp"));
-            if (QFileInfo::exists(siblingWebp)) {
+            const QString stem = fi.completeBaseName();
+            if (QFileInfo::exists(grandParent.filePath(QStringLiteral("webp/") + stem + QStringLiteral(".webp")))
+                || QFileInfo::exists(grandParent.filePath(QStringLiteral("webp/") + stem + QStringLiteral(".WEBP")))) {
                 return true;
             }
         }
@@ -236,9 +253,12 @@ OcrConfig AiOcrExtractor::loadConfig()
                 cfg.backendPreference = st.value(QStringLiteral("General/Backend"), QStringLiteral("auto")).toString().toStdString();
                 cfg.devicePreference = KdeInference::parseDeviceKind(
                     st.value(QStringLiteral("General/Device"), QStringLiteral("auto")).toString().toStdString());
-                const QString langs = st.contains(QStringLiteral("General/Languages"))
-                    ? st.value(QStringLiteral("General/Languages")).toString()
-                    : st.value(QStringLiteral("General/Language"), QStringLiteral("auto")).toString();
+                const QVariant langsVar = st.contains(QStringLiteral("General/Languages"))
+                    ? st.value(QStringLiteral("General/Languages"))
+                    : st.value(QStringLiteral("General/Language"), QStringLiteral("auto"));
+                const QString langs = (langsVar.typeId() == QMetaType::QStringList)
+                    ? langsVar.toStringList().join(QLatin1Char(','))
+                    : langsVar.toString();
                 cfg.languages = langs.toStdString();
                 cfg.enablePdfScans = st.value(QStringLiteral("PDF/EnableScannedPdf"), cfg.enablePdfScans).toBool();
                 cfg.maxPdfPages = parseIntSetting(st, QStringLiteral("PDF/MaxPages"), cfg.maxPdfPages, 1, 100);
@@ -366,54 +386,51 @@ void AiOcrExtractor::extractImage(const QString &filePath,
         }
     }
 
-    // Decode all pages (supports multi-page TIFF scans, bounded by cfg.maxPdfPages).
-    std::vector<QImage> frames;
+    // Stream pages one-by-one (prevents holding multi-page TIFF scans in RAM simultaneously).
     const int maxFrames = std::max(1, cfg.maxPdfPages);
+    KdeInference::AcceleratorLease lease;
+    bool leaseAcquired = false;
+
+    QStringList allLines;
     for (int f = 0; f < maxFrames; ++f) {
-        const QImage img = reader.read();
-        if (img.isNull()) {
+        const QImage frame = reader.read();
+        if (frame.isNull()) {
             break;
         }
-        const qint64 pixels = static_cast<qint64>(img.width()) * static_cast<qint64>(img.height());
-        if (img.width() >= cfg.minImageSidePx && img.height() >= cfg.minImageSidePx
+        const qint64 pixels = static_cast<qint64>(frame.width()) * static_cast<qint64>(frame.height());
+        if (frame.width() >= cfg.minImageSidePx && frame.height() >= cfg.minImageSidePx
             && pixels <= cfg.maxImagePixels) {
-            frames.push_back(img);
+            if (!leaseAcquired) {
+                if (!lease.acquire(QStringLiteral("kfilemetadata-ai-ocr"), QStringLiteral("background"), 256)) {
+                    qCWarning(KFILEMETADATA_AI_OCR) << "Skipping OCR: background accelerator lease timed out";
+                    return;
+                }
+                leaseAcquired = true;
+            }
+            std::string err;
+            QStringList pageLines;
+            {
+                std::lock_guard<std::mutex> lock(m_pipelineMutex);
+                if (!m_pipeline.ensureLoaded(cfg, &err)) {
+                    qCWarning(KFILEMETADATA_AI_OCR) << "OCR pipeline unavailable:" << QString::fromStdString(err);
+                    lease.release();
+                    return;
+                }
+                pageLines = m_pipeline.recognizeImage(frame, &err);
+            }
+            if (!err.empty()) {
+                qCWarning(KFILEMETADATA_AI_OCR) << "OCR frame error:" << QString::fromStdString(err);
+            }
+            allLines.append(pageLines);
+            lease.heartbeat();
         }
         if (!reader.canRead() || !reader.jumpToNextImage()) {
             break;
         }
     }
 
-    if (frames.empty()) {
+    if (!leaseAcquired) {
         return;
-    }
-
-    // Acquire background-priority accelerator lease BEFORE locking m_pipelineMutex or loading models
-    // (AcceleratorLease::acquire may spin QCoreApplication::processEvents while queued).
-    KdeInference::AcceleratorLease lease;
-    if (!lease.acquire(QStringLiteral("kfilemetadata-ai-ocr"), QStringLiteral("background"), 256)) {
-        qCWarning(KFILEMETADATA_AI_OCR) << "Skipping OCR: background accelerator lease timed out";
-        return;
-    }
-
-    QStringList allLines;
-    for (const QImage &frame : frames) {
-        std::string err;
-        QStringList pageLines;
-        {
-            std::lock_guard<std::mutex> lock(m_pipelineMutex);
-            if (!m_pipeline.ensureLoaded(cfg, &err)) {
-                qCWarning(KFILEMETADATA_AI_OCR) << "OCR pipeline unavailable:" << QString::fromStdString(err);
-                lease.release();
-                return;
-            }
-            pageLines = m_pipeline.recognizeImage(frame, &err);
-        }
-        if (!err.empty()) {
-            qCWarning(KFILEMETADATA_AI_OCR) << "OCR frame error:" << QString::fromStdString(err);
-        }
-        allLines.append(pageLines);
-        lease.heartbeat();
     }
 
     lease.release();
@@ -421,6 +438,9 @@ void AiOcrExtractor::extractImage(const QString &filePath,
     // if process RSS exceeds 1200 MiB during a huge crawl, drop compiled sessions immediately.
     if (currentProcessRssMb() > 1200) {
         releasePipelineSafely();
+#ifdef __GLIBC__
+        ::malloc_trim(0);
+#endif
     } else {
         scheduleIdleUnload(cfg.idleUnloadSeconds);
     }
@@ -526,7 +546,14 @@ void AiOcrExtractor::extractPdfScan(const QString &filePath,
     }
 
     lease.release();
-    scheduleIdleUnload(cfg.idleUnloadSeconds);
+    if (currentProcessRssMb() > 1200) {
+        releasePipelineSafely();
+#ifdef __GLIBC__
+        ::malloc_trim(0);
+#endif
+    } else {
+        scheduleIdleUnload(cfg.idleUnloadSeconds);
+    }
 
     if (!allLines.isEmpty()) {
         result->append(allLines.join(QLatin1Char('\n')));
